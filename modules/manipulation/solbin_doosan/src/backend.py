@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -37,7 +38,7 @@ from tf2_ros import Buffer, TransformListener
 from motion import TrajectoryExecutor, limit_flange_speed
 from jog import ServoJog
 from camera_sources import rgb_devices, preferred_rgb_profile
-from recording import ActionRecorder, DATE_FOLDER, SESSION_FOLDER, LEGACY_SESSION, find_recording_directory
+from recording import ActionRecorder, CAMERA_ROLES, DATE_FOLDER, SESSION_FOLDER, LEGACY_SESSION, find_recording_directory
 from gripper import Gripper
 from bringup import BringupManager
 
@@ -88,6 +89,23 @@ def matching_tool_model(urdf, settings):
     except (ET.ParseError,AttributeError,TypeError,KeyError,ValueError):
         return False
 
+@dataclass
+class CameraFeed:
+    subscription: object = None
+    source: str | None = None
+    error: str | None = None
+    frame: bytes | None = None
+    sequence: int = 0
+    data: dict = field(default_factory=dict)
+    times: deque = field(default_factory=lambda: deque(maxlen=180))
+    target_fps: float | None = None
+
+    def status(self, now):
+        connected = bool(self.data and now - self.data['time'] < 2)
+        return dict(connected=connected, source=self.source, error=self.error,
+                    **(self.data if connected else {}))
+
+
 class Control(Node):
     def __init__(self):
         super().__init__('e0509_web_monitor')
@@ -101,15 +119,7 @@ class Control(Node):
         self.joint_time = self.disconnected = None
         self.joint_samples = deque(maxlen=250)
         self.network_ok = False
-        self.camera = None
-        self.camera_source = None
-        self.camera_error = None
-        self.camera_generation = 0
-        self.frame = None
-        self.camera_data = {}
-        self.camera_times=deque(maxlen=180)
-        self.camera_target_fps=None
-        self.frame_sequence=0
+        self.cameras = {role: CameraFeed() for role in CAMERA_ROLES}
         self.current_poll_busy=False
         self.recorder=ActionRecorder(recording_root(),self.recording_snapshot)
         self.planning = '대기'
@@ -383,11 +393,13 @@ class Control(Node):
 
     def recording_start(self):
         with self.lock:
-            if not self.status()['camera_connected']:
-                return result(False,'카메라 RGB 연결 후 녹화를 시작하세요.')
-            if not self.status()['connected']:
+            status = self.status()
+            if not all(camera['connected'] for camera in status['cameras'].values()):
+                return result(False,'핸드 카메라와 탑뷰 카메라 연결 후 녹화를 시작하세요.')
+            if not status['connected']:
                 return result(False,'실물 로봇 연결 후 녹화를 시작하세요.')
-            fps=self.camera_target_fps or self.camera_data.get('fps') or 30
+            fps = min(camera.get('target_fps') or camera.get('fps') or 30
+                      for camera in status['cameras'].values())
             try:
                 return result(True,'행동 녹화 시작',recording=self.recorder.start(fps))
             except Exception as error:
@@ -454,99 +466,106 @@ class Control(Node):
         return cameras
 
     def connect_realsense(self):
-        if self.status()['camera_connected']:
-            return result(True,'기존 카메라 연결 유지')
-        preferred=next((item for item in self.devices() if item.get('realsense')),None)
-        if not preferred:
-            return result(False,'RealSense RGB 미탐색')
-        return self.camera_start(preferred['id'])
+        # Keep the connection workflow entry point used by BringupManager.
+        for device in self.devices():
+            role = device.get('preferred_role')
+            if role and (not self.cameras[role].source or self.cameras[role].error):
+                self.camera_start(device['id'], role)
+        return result(True,'카메라 영상 확인 중') if self.cameras['hand'].source else result(False,'RealSense RGB 미탐색')
 
-    def camera_stop(self):
+    def camera_stop(self, role='hand'):
         with self.lock:
-            self.camera_generation += 1
-            if self.camera and not isinstance(self.camera,str):
-                self.destroy_subscription(self.camera)
-            self.camera = None
-            self.camera_source = None
-            self.camera_error = None
-            self.frame = None
-            self.camera_data = {}
-            self.camera_times.clear()
-            self.camera_target_fps=None
+            feed = self.cameras[role]
+            self.cameras[role] = CameraFeed()
+            if feed.subscription is not None:
+                self.destroy_subscription(feed.subscription)
+            self.recorder.clear_frame(role)
         return result(True,'카메라 연결 해제')
 
-    def update_frame(self, frame, generation, lag=None):
+    def update_frame(self, role, feed, frame, lag=None):
+        now = time.monotonic()
         ok, jpeg = cv2.imencode('.jpg',frame,[cv2.IMWRITE_JPEG_QUALITY,80])
         if not ok:
             return
         with self.lock:
-            if generation != self.camera_generation:
+            if self.cameras[role] is not feed:
                 return
-            now = time.monotonic()
-            self.camera_times.append(now)
-            fps=(len(self.camera_times)-1)/(now-self.camera_times[0]) if len(self.camera_times)>1 and now>self.camera_times[0] else None
-            self.frame=jpeg.tobytes()
-            self.frame_sequence+=1
-            self.camera_data=dict(time=now,resolution=f'{frame.shape[1]} × {frame.shape[0]}',fps=round(fps,1) if fps else None,target_fps=self.camera_target_fps,lag_ms=lag)
-            self.recorder.accept_frame(frame,now)
+            feed.times.append(now)
+            elapsed = now - feed.times[0]
+            fps = (len(feed.times)-1) / elapsed if elapsed > 0 else None
+            feed.frame = jpeg.tobytes()
+            feed.sequence += 1
+            feed.data = dict(time=now, resolution=f'{frame.shape[1]} × {frame.shape[0]}',
+                             fps=round(fps,1) if fps else None, target_fps=feed.target_fps, lag_ms=lag)
+            self.recorder.accept_frame(role,frame,now)
 
-    def camera_start(self,source):
-        candidates=self.devices()
+    def camera_start(self, source, role='hand'):
+        candidates = self.devices()
         if source.startswith('/dev/'):
-            matched=next((item for item in candidates if item['id'].startswith('/dev/') and os.path.realpath(item['id'])==os.path.realpath(source)),None)
+            matched = next((item for item in candidates if item['id'].startswith('/dev/')
+                            and os.path.realpath(item['id']) == os.path.realpath(source)), None)
             if matched:
-                source=matched['id']
-        if source not in [x['id'] for x in candidates] and not source.startswith(('rtsp://','http://','https://')):
+                source = matched['id']
+        matched = next((item for item in candidates if item['id'] == source), None)
+        if not matched and not source.startswith(('rtsp://','http://','https://')):
             raise ValueError('탐색된 RGB 카메라를 선택하세요.')
-        matched=next((item for item in candidates if item['id']==source),{})
-        profile=preferred_rgb_profile(source) if matched.get('realsense') else None
-        self.camera_stop()
-        self.camera_target_fps=profile['fps'] if profile else None
-        self.camera_source=source
-        generation = self.camera_generation
-        if source.startswith('/') and not source.startswith('/dev/'):
-            def receive(msg):
-                try:
-                    stamp = msg.header.stamp.sec + msg.header.stamp.nanosec/1e9
-                    lag = (time.time()-stamp)*1000 if stamp else None
-                    self.update_frame(self.bridge.imgmsg_to_cv2(msg,'bgr8'),generation,lag)
-                except Exception as e:
-                    self.get_logger().warning(str(e))
-            self.camera = self.create_subscription(Image,source,receive,qos_profile_sensor_data)
-        else:
-            self.camera = source
-            def read():
-                capture = cv2.VideoCapture(source,cv2.CAP_V4L2) if source.startswith('/dev/') else cv2.VideoCapture(source)
-                try:
-                    if not capture.isOpened():
-                        raise RuntimeError('RGB 카메라를 열 수 없습니다.')
-                    if profile:
-                        capture.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc(*'YUYV'))
-                        capture.set(cv2.CAP_PROP_FRAME_WIDTH,profile['width'])
-                        capture.set(cv2.CAP_PROP_FRAME_HEIGHT,profile['height'])
-                        capture.set(cv2.CAP_PROP_FPS,profile['fps'])
+        device_role = (matched or {}).get('preferred_role')
+        profile = preferred_rgb_profile(source) if device_role == 'hand' else None
+        if device_role == 'top':
+            profile = dict(fourcc='MJPG', width=1280, height=720, fps=30)
+        with self.lock:
+            feed = self.cameras[role]
+            if feed.source == source and not feed.error:
+                return result(True,'기존 카메라 연결 유지')
+            if any(other.source == source for name,other in self.cameras.items() if name != role):
+                return result(False,'다른 화면에서 이미 사용 중인 카메라입니다.')
+            self.camera_stop(role)
+            feed = self.cameras[role]
+            feed.source = source
+            feed.target_fps = profile['fps'] if profile else None
+            if source.startswith('/') and not source.startswith('/dev/'):
+                def receive(msg):
+                    try:
+                        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec/1e9
+                        lag = (time.time()-stamp)*1000 if stamp else None
+                        self.update_frame(role,feed,self.bridge.imgmsg_to_cv2(msg,'bgr8'),lag)
+                    except Exception as error:
+                        self.get_logger().warning(str(error))
+                feed.subscription = self.create_subscription(Image,source,receive,qos_profile_sensor_data)
+            else:
+                def read():
+                    capture = None
+                    try:
+                        capture = cv2.VideoCapture(source,cv2.CAP_V4L2) if source.startswith('/dev/') else cv2.VideoCapture(source)
+                        if not capture.isOpened():
+                            raise RuntimeError('RGB 카메라를 열 수 없습니다.')
+                        if profile:
+                            capture.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc(*profile.get('fourcc','YUYV')))
+                            capture.set(cv2.CAP_PROP_FRAME_WIDTH,profile['width'])
+                            capture.set(cv2.CAP_PROP_FRAME_HEIGHT,profile['height'])
+                            capture.set(cv2.CAP_PROP_FPS,profile['fps'])
                         with self.lock:
-                            if generation==self.camera_generation:
-                                self.camera_target_fps=capture.get(cv2.CAP_PROP_FPS) or profile['fps']
-                    while generation == self.camera_generation:
-                        ok,frame = capture.read()
-                        if not ok:
-                            raise RuntimeError('RGB 영상 프레임을 수신하지 못했습니다.')
-                        self.update_frame(frame,generation)
-                except Exception as error:
-                    with self.lock:
-                        if generation==self.camera_generation:
-                            self.camera_error=str(error)
-                finally:
-                    capture.release()
-            threading.Thread(target=read,daemon=True).start()
+                            feed.target_fps = capture.get(cv2.CAP_PROP_FPS) or feed.target_fps
+                        while self.cameras[role] is feed:
+                            ok,frame = capture.read()
+                            if not ok:
+                                raise RuntimeError('RGB 영상 프레임을 수신하지 못했습니다.')
+                            self.update_frame(role,feed,frame)
+                    except Exception as error:
+                        with self.lock:
+                            feed.error = str(error)
+                    finally:
+                        if capture is not None:
+                            capture.release()
+                threading.Thread(target=read,daemon=True).start()
         return result(True,'영상 수신 대기')
 
     def status(self):
         with self.lock:
             age = time.monotonic()-self.joint_time if self.joint_time else None
-            camera = self.camera_data.copy()
-            fresh_camera = bool(camera and time.monotonic()-camera['time']<2)
+            now = time.monotonic()
+            cameras = {role: feed.status(now) for role,feed in self.cameras.items()}
+            hand = cameras['hand']
             data = self.data.copy()
             fresh = bool(self.attached and age is not None and age<2 and not self.disconnected)
             if not fresh:
@@ -556,7 +575,8 @@ class Control(Node):
             return dict(**data, attached=self.attached, connected=fresh and (SIMULATION or (self.network_ok and state is not None)), ros_joint_fresh=fresh, network_verified=self.network_ok,
                         joint_age=age, state_label=STATES[state] if state is not None and 0<=state<len(STATES) else 'N/A',
                         mode_label=MODES[mode] if mode is not None and 0<=mode<len(MODES) else 'N/A',
-                        camera=camera if fresh_camera else {},camera_connected=fresh_camera,camera_source=self.camera_source,camera_error=self.camera_error,recording=self.recorder.status(),gripper_current_ma=self.recording_snapshot()['gripper_current_ma'],gripper_current_topic=self.prefix+'/solbin/gripper/current_ma',
+                        cameras=cameras, camera=hand if hand['connected'] else {}, camera_connected=hand['connected'],
+                        camera_source=hand['source'], camera_error=hand['error'],recording=self.recorder.status(),gripper_current_ma=self.recording_snapshot()['gripper_current_ma'],gripper_current_topic=self.prefix+'/solbin/gripper/current_ma',
                         moveit=bool(self.attached and self.driver_clients.get('cartesian') and self.driver_clients['cartesian'].service_is_ready()),
                         ros=True, planning=self.planning, config=self.config,
                         gripper='RH-P12-RN(A) · 응답 확인' if self.gripper_state else 'RH-P12-RN(A) · Flange X1 통신 미검증',
@@ -664,7 +684,7 @@ class Control(Node):
             elif not self.config['tool_verified']:
                 reasons.append('일반 조종용 실제 장착 충돌 모델 검증 필요')
             elif not self.active_tool_model_ready():
-                reasons.append('MoveIt 장착 충돌 모델 확인 필요')
+                reasons.append('MoveIt 25 mm 충돌 모델 확인 필요')
             elif self.jog and self.jog.output.get_publisher_count()>1:
                 reasons.append('MoveIt Servo 중복 궤적 발행 · 중복 노드 정리 필요')
             elif not self.jog or not self.jog.ready():
@@ -1134,7 +1154,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length',str(len(raw)))
             self.end_headers()
             return self.wfile.write(raw)
-        if path=='/camera.mjpg':
+        camera_path = re.fullmatch(r'/camera(?:/(hand|top))?\.(jpg|mjpg)', path)
+        if camera_path:
+            role, format_name = camera_path.groups()
+            role = role or 'hand'
+            with control.lock:
+                feed = control.cameras[role]
+                frame = feed.frame
+            if not frame:
+                return self.send_error(404)
+            if format_name == 'jpg':
+                self.send_response(200)
+                self.send_header('Content-Type','image/jpeg')
+                self.send_header('Cache-Control','no-store')
+                self.end_headers()
+                return self.wfile.write(frame)
             self.send_response(200)
             self.send_header('Content-Type','multipart/x-mixed-replace; boundary=frame')
             self.send_header('Cache-Control','no-store')
@@ -1143,15 +1177,17 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 while True:
                     with control.lock:
-                        sequence=control.frame_sequence
-                        frame=control.frame
+                        if control.cameras[role] is not feed or not feed.status(time.monotonic())['connected']:
+                            return
+                        sequence=feed.sequence
+                        frame=feed.frame
                     if frame and sequence!=last:
                         self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '+str(len(frame)).encode()+b'\r\n\r\n'+frame+b'\r\n')
                         last=sequence
                     time.sleep(.005)
             except (BrokenPipeError,ConnectionResetError,OSError):
                 return
-        match=re.fullmatch(rf'/recordings/({DATE_FOLDER}/{SESSION_FOLDER}|{LEGACY_SESSION})/(report\.html|report\.xlsx|top\.mp4|playback\.mp4|samples\.csv)',unquote(path))
+        match=re.fullmatch(rf'/recordings/({DATE_FOLDER}/{SESSION_FOLDER}|{LEGACY_SESSION})/(report\.html|report\.xlsx|hand\.mp4|top\.mp4|playback\.mp4|samples\.csv)',unquote(path))
         if match:
             session,filename=match.groups()
             directory=find_recording_directory(control.recorder.root,session)
@@ -1161,7 +1197,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error(404)
             file=directory/filename
             content_type={'report.html':'text/html; charset=utf-8','report.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                          'top.mp4':'video/mp4','playback.mp4':'video/mp4','samples.csv':'text/csv; charset=utf-8'}[file.name]
+                          'hand.mp4':'video/mp4','top.mp4':'video/mp4','playback.mp4':'video/mp4','samples.csv':'text/csv; charset=utf-8'}[file.name]
             size=file.stat().st_size
             first,last=0,size-1
             is_video=content_type=='video/mp4'
@@ -1201,11 +1237,6 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError,ConnectionResetError):
                 pass
             return
-        if path=='/camera.jpg':
-            with control.lock: frame=control.frame
-            if not frame: return self.send_error(404)
-            self.send_response(200); self.send_header('Content-Type','image/jpeg'); self.send_header('Cache-Control','no-store'); self.end_headers()
-            return self.wfile.write(frame)
         asset={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}.get(path)
         if not asset: return self.send_error(404)
         raw=(ROOT/'src'/'static'/asset).read_bytes()
@@ -1227,7 +1258,9 @@ class Handler(BaseHTTPRequestHandler):
                     '/api/bringup/restart':lambda:control.bringup.operate('restart',body),
                     '/api/connect':lambda:control.attach(body),'/api/disconnect':control.detach,
                     '/api/recording/start':control.recording_start,'/api/recording/stop':control.recording_stop,
-                    '/api/camera/start':lambda:control.camera_start(body['source']),'/api/camera/stop':control.camera_stop,
+                    '/api/camera/defaults':control.connect_realsense,
+                    '/api/camera/start':lambda:control.camera_start(body['source'],body.get('role','hand')),
+                    '/api/camera/stop':lambda:control.camera_stop(body.get('role','hand')),
                     '/api/plan':lambda:control.plan(body['axis'],body['sign'],float(body['step']),bool(body.get('execute',False))),
                     '/api/cancel':lambda:cancel_plan(body.get('reason')),'/api/arm':control.arm,'/api/home':lambda:control.home(body.get('execute') is True,body.get('speed_mm_s')),'/api/joint/move':lambda:control.move_joints(body,execute=body.get('execute') is True),'/api/heartbeat':control.heartbeat,'/api/disarm':lambda:cancel_plan(),'/api/gripper':lambda:control.check_gripper(body),'/api/gripper/move':lambda:control.move_gripper(body)}
             if self.path not in routes: return self.send_error(404)
@@ -1241,7 +1274,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(result(False,str(e)),400)
 
     def log_message(self,fmt,*args):
-        if self.path not in ('/api/status','/camera.jpg','/camera.mjpg','/api/jog/pulse'):
+        if self.path not in ('/api/status','/api/jog/pulse') and not self.path.startswith('/camera'):
             super().log_message(fmt,*args)
 
 def cancel_plan(reason=None):
@@ -1271,7 +1304,8 @@ if __name__=='__main__':
         server.serve_forever()
     finally:
         control.recorder.close()
-        control.camera_stop()
+        for role in CAMERA_ROLES:
+            control.camera_stop(role)
         control.detach()
         executor.shutdown()
         control.destroy_node()

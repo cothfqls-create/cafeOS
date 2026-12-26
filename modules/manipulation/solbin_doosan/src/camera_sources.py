@@ -43,7 +43,8 @@ def rgb_devices():
                     continue
             stable=next((candidate for candidate in stable_paths if os.path.realpath(candidate)==path),path)
             label=f'RealSense · RGB Color ({path})' if realsense else f'{name} ({path})'
-            devices.append({'id':stable,'label':label,'realsense':realsense})
+            preferred_role = 'hand' if realsense else 'top' if 'snap u2' in name.lower() else None
+            devices.append({'id':stable,'label':label,'realsense':realsense,'preferred_role':preferred_role})
         except OSError:
             continue
     return sorted(devices,key=lambda device: not device['realsense'])

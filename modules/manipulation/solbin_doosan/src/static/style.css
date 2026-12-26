@@ -24,3 +24,60 @@
 .jog-input-mode{margin-top:10px}.joint-jog-keys{text-align:center;margin:12px 0}.joint-key-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:8px 0}.joint-key-grid div{background:#242e3a;border-radius:6px;padding:6px}.joint-key-grid strong{display:block;margin-bottom:4px}.joint-key-grid button{padding:7px;min-width:40px;margin:2px;touch-action:none}.joint-jog-keys button[data-held="true"]{background:#28664f;border-color:#83d7b1}
 
 .manual-gripper{margin-top:14px;padding:10px;border:1px solid #3a4a5a;border-radius:8px;background:#19232d}.manual-gripper .bar{margin-bottom:8px}.manual-gripper input{width:76px}.manual-gripper .row{gap:6px}.manual-gripper .muted{font-size:11px}
+
+.camera .screen #handView {
+    transform: rotate(180deg);
+}
+
+.camera-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+.camera-grid .screen { min-height: 0; }
+.camera-grid .screen img[hidden] { display: none; }
+.camera-grid .controls { flex-wrap: wrap; }
+.camera-grid .controls select { flex: 1; min-width: 0; }
+.camera-grid .bar { flex-wrap: wrap; }
+.camera-actions { margin: 8px 0 12px; }
+@media (max-width: 700px) {
+    .camera-grid { gap: 8px; }
+    .camera-grid .bar, .camera-grid .controls { padding: 8px; }
+    .camera-grid .controls select { flex-basis: 100%; }
+}
+
+#motionPanel [hidden]{display:none}
+.motion-head{flex-wrap:wrap;border-bottom:1px solid #384452;padding-bottom:10px}
+.motion-head h2{margin:0}
+.motion-head .row{gap:7px}
+.motion-head button,.motion-head select{padding:8px}
+.motion-layout{display:grid;grid-template-columns:170px minmax(0,1fr);gap:18px;margin-top:12px}
+#actionList{display:grid;align-content:start;gap:4px;border-right:1px solid #384452;padding-right:12px}
+#actionList button{background:transparent;border:1px solid transparent;text-align:left;color:#c4cfdd}
+#actionList button:hover{background:#293644}
+#actionList button[aria-pressed=true]{background:#283e52;border-color:#496887;color:#e2f1ff;font-weight:650}
+#actionList button[aria-pressed=true]::after{content:'✓';float:right;color:#90d8ff}
+.motion-detail{min-width:0}
+.motion-detail .manual-gripper,.motion-detail .jog-input-mode{margin:0}
+.motion-detail .joint-target{grid-template-columns:auto 1fr}
+.motion-detail .joint-target input{grid-column:1/-1}
+.motion-detail .joint-target:has(input:disabled){opacity:.55}
+#actionBar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid #384452}
+#actionSummary{flex:1 1 210px;color:#bdd7ec}
+#actionRun{font-weight:650}
+#motionDialogText{white-space:pre-line;margin:12px 0}
+@media(max-width:720px){
+ .motion-layout{grid-template-columns:minmax(0,1fr);gap:12px}
+ #actionList{grid-template-columns:repeat(2,minmax(0,1fr));border:0;padding:0}
+ .manual-gripper .bar{flex-wrap:wrap}
+ .grid>section{min-width:0}
+}
+
+#actionText{white-space:pre-line;line-height:1.7;margin:14px 0}#actionDialog{background:#202a36;color:#edf4fb;border:1px solid #556b7d;border-radius:12px;max-width:min(460px,94%);padding:18px}#actionDialog::backdrop{background:#0009}
+
+.device-options summary{cursor:pointer;font-weight:600;color:#c0d6e8}
+.device-options[open] summary{margin-bottom:12px}
+#motionPanel .motion-head{position:sticky;top:0;z-index:2;background:#1e2530;padding:8px 0}
+#motionPanel .motion-head .row{flex:1;justify-content:flex-end}
+#motionPanel .motion-head #stop{font-weight:650}
+@media(max-width:720px){#motionPanel .motion-head{position:static}.motion-head .row{flex-basis:100%;justify-content:flex-start}}

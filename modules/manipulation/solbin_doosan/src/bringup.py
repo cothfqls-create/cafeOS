@@ -263,11 +263,11 @@ class BringupManager:
                         suffix=' · 그리퍼 준비 확인' if gripper['ok'] and writes_ready else ' · 그리퍼 상태 확인 필요'
                     else:
                         suffix=''
-                    self.stage='7/7 RealSense RGB 확인'
+                    self.stage='7/7 핸드·탑뷰 카메라 확인'
                     if self.enabled:
                         camera=self.node.connect_realsense()
                         if camera['ok']:
-                            suffix+=' · RealSense 연결 요청'
+                            suffix+=' · 카메라 연결 요청'
                     status=self.node.status()
                     return dict(ok=True,message='로봇 연결 확인 · 궤적 컨트롤러 및 Servo 준비 완료'+suffix,status=status)
             time.sleep(.35)
