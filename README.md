@@ -21,13 +21,14 @@ docker compose --profile robot-arm build
 docker compose --profile robot-arm run --rm robot-arm
 ```
 
-다른 역할은 serving-robot, kiosk, integration으로 바꾼다. 현재 Compose는 공통 개발 셸이며 완성된 장비 제어 이미지가 아니다. 로봇팔 패키지 의존성은 별도 검증 후 추가할 예정이다.
+다른 역할은 omx, serving-robot, kiosk, integration으로 바꾼다. 현재 Compose는 공통 개발 셸이며 완성된 장비 제어 이미지가 아니다. 로봇팔 패키지 의존성은 별도 검증 후 추가할 예정이다.
 
 ## 역할과 소유권
 
 | 팀 | 책임 |
 | --- | --- |
 | robot-arm | Doosan, 그리퍼, 컵/용기 파지, 정량 투입, 세척 |
+| omx | OpenManipulator-X (OMX), 두산 로봇팔 보조 작업 및 협업 제어 |
 | serving-robot | Pinky, Nav2, 도킹, 인계 후 서빙 |
 | kiosk | 메뉴, 주문, 진행 상태 UI |
 | integration | 공통 인터페이스, 시스템 통합 및 시험 |
@@ -46,6 +47,6 @@ docker compose --profile robot-arm run --rm robot-arm
 
 ## 현재 범위
 
-초기 스캐폴드다. 기존 프로토타입이나 미확정 설계는 아직 이관하지 않았다. ROS 2 어댑터 및 실물 제어는 개발 예정이며 본 저장소는 실제 장비를 구동하지 않는다. 공개 저장소에 실제 IP, 토큰, 고객 데이터, 현장 위치, 캘리브레이션 결과를 커밋하지 않는다.
+초기 스캐폴드와 [E0509 로봇팔 제어 프로토타입](modules/manipulation/solbin_doosan/README.md)을 포함한다. 공통 cafeOS 인터페이스 및 공정 통합은 개발 예정이다. 기본 개발 환경은 실제 장비를 구동하지 않는다. 공개 저장소에 실제 IP, 토큰, 고객 데이터, 현장 위치, 캘리브레이션 결과를 커밋하지 않는다.
 
 자세한 내용: [아키텍처](docs/architecture.md) · [개발 규칙](AGENTS.md) · [역할별 설치](docs/development.md).
