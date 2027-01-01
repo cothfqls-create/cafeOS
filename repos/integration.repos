@@ -1,1 +1,6 @@
-repositories: {}
+# Integration profile only. Keep team source in its own repository.
+repositories:
+  cafe_interfaces:
+    type: git
+    url: https://github.com/cafeOS-robotics/cafe_interfaces.git
+    version: ea052741736baead8b73e41f849b39a8d0b7c156
